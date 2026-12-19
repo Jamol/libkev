@@ -27,6 +27,7 @@
 #include "TimerManager.h"
 #include "utils/kmobject.h"
 #include "utils/kmilist.h"
+#include "utils/defer.h"
 
 #ifdef KUMA_OS_WIN
 # include <Ws2tcpip.h>
@@ -58,10 +59,6 @@ public:
     {
         std::exchange(task, nullptr);
     }
-    bool isActive() const
-    {
-        return bool(task);
-    }
 
     EventLoop::Task task;
     std::string     debug_str;
@@ -79,14 +76,13 @@ public:
         auto expected = State::ACTIVE;
         if (state_.compare_exchange_strong(expected, State::RUNNING)) {
             std::lock_guard<std::mutex> g(mlock);
-            // make sure the state is reset even if the task throws an exception
-            struct StateGuard
-            {
-                std::atomic<State> &state;
-                ~StateGuard() { state.exchange(State::INACTIVE); }
-            } state_guard{ state_ };
+            DEFER(state_.exchange(State::INACTIVE));
             TaskSlot::operator()();
         }
+    }
+    bool isActive() const
+    {
+        return bool(task);
     }
     void cancel(bool inLoopThread)
     {
@@ -119,6 +115,16 @@ class DelayedTaskSlot final : public TaskSlot
 {
 public:
     DelayedTaskSlot(EventLoop::Impl *loop, EventLoop::Task &&t, std::string debug_str);
+    void operator() () override
+    {
+        running = true;
+        DEFER(running = false);
+        TaskSlot::operator()();
+    }
+    bool isActive() const
+    {
+        return running || bool(task);
+    }
     void cancel()
     {
         timer.cancel();
@@ -126,7 +132,8 @@ public:
     }
 
 public:
-    Timer::Impl     timer;
+    Timer::Impl         timer;
+    std::atomic<bool>   running{false};
 };
 using DelayedTaskSlotPtr = std::shared_ptr<DelayedTaskSlot>;
 using DelayedTaskQueue = std::list<DelayedTaskSlotPtr>;
