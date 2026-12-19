@@ -138,6 +138,7 @@ private:
     void set_tv0_bitmap(int idx);
     void clear_tv0_bitmap(int idx);
     int find_first_set_in_bitmap(int idx);
+    int calcRemainLocked(TICK_COUNT_TYPE cur_tick);
 
     void handleRunningTimerCancellationLocked(TimerNode* timer_node, std::unique_lock<std::mutex>& ul);
     void handlePendingTimerCancellationLocked(TimerNode* timer_node);
@@ -151,7 +152,7 @@ private:
     TimerNode* reschedule_node_{ nullptr };
     TimerNode* cancelling_node_{ nullptr };
     bool shutdown_{ false };
-    unsigned long last_remain_ms_ = -1;
+    long last_remain_ms_{ -1 };
     TICK_COUNT_TYPE last_tick_{ 0 };
     uint32_t timer_count_{ 0 };
     uint32_t tv0_bitmap_[8]; // 1 -- have timer in this slot

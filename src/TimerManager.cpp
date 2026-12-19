@@ -129,12 +129,19 @@ bool TimerManager::scheduleTimer(TimerNode *timer_node, uint32_t delay_ms, Timer
         
         ret = addTimer(timer_node, FROM_SCHEDULE);
         if (ret) {
-            long diff = long(now_tick - last_tick_);
-            if(last_remain_ms_ == -1 || (diff >= 0 && delay_ms < last_remain_ms_ - diff)) {
-                // need update poll wait time
-                if (!inSameThread()) {
-                    loop_->wakeup();
+            long diff = static_cast<long>(now_tick - last_tick_);
+            long remain = last_remain_ms_;
+            bool need_update = remain == -1;
+            if (remain > 0 && diff >= 0) {
+                uint64_t new_remain = static_cast<uint64_t>(delay_ms)
+                    + static_cast<uint64_t>(diff);
+                if (new_remain < static_cast<uint64_t>(remain)) {
+                    last_remain_ms_ = static_cast<long>(new_remain ? new_remain : 1);
+                    need_update = true;
                 }
+            }
+            if (need_update && !inSameThread()) {
+                loop_->wakeup();
             }
         } else {
             // scheduling failed, don't leave the callback in the node: the callback may
@@ -318,6 +325,27 @@ int TimerManager::find_first_set_in_bitmap(int idx)
     return pos;
 }
 
+int TimerManager::calcRemainLocked(TICK_COUNT_TYPE cur_tick)
+{
+    int remain = find_first_set_in_bitmap(cur_tick & TIMER_VECTOR_MASK);
+    if (-1 == remain) {
+        remain = TIMER_VECTOR_SIZE;
+    }
+    // Timers in tv1 are only cascaded when the next 256ms window boundary is
+    // crossed, which cascades tv_[1][(window + 1) & MASK]. If that bucket has
+    // timers, wake up at the boundary so cascadeTimer() moves them down to tv0
+    // in time, even when tv0 still has a later timer: the boundary may be
+    // closer than the first tv0 slot.
+    int next_bucket = static_cast<int>(((cur_tick >> TIMER_VECTOR_BITS) + 1) & TIMER_VECTOR_MASK);
+    if (!list_empty(&tv_[1][next_bucket])) {
+        int to_boundary = TIMER_VECTOR_SIZE - static_cast<int>(cur_tick & TIMER_VECTOR_MASK);
+        if (to_boundary < remain) {
+            remain = to_boundary;
+        }
+    }
+    return remain;
+}
+
 bool TimerManager::addTimer(TimerNode* timer_node, FROM from)
 {
     if(0 == timer_count_ && FROM_SCHEDULE == from) {
@@ -430,7 +458,7 @@ int TimerManager::checkExpire(unsigned long* remain_ms)
     if(0 == timer_count_) {
         last_remain_ms_ = -1;
         if (remain_ms) {
-            *remain_ms = last_remain_ms_;
+            *remain_ms = static_cast<unsigned long>(-1);
         }
         return 0;
     }
@@ -438,15 +466,14 @@ int TimerManager::checkExpire(unsigned long* remain_ms)
     TICK_COUNT_TYPE delta_tick = calc_time_elapse_delta_ms(now_tick, last_tick_);
     if(0 == delta_tick) {
         if(remain_ms) {
-            if(last_remain_ms_ != -1 && last_remain_ms_ != 0) {
-                *remain_ms = last_remain_ms_;
+            long remain = last_remain_ms_;
+            if(remain != -1 && remain != 0) {
+                *remain_ms = static_cast<unsigned long>(remain);
             } else {
                 // calc remain time in ms
                 std::unique_lock<std::mutex> ul(mutex_);
-                int pos = find_first_set_in_bitmap(now_tick & TIMER_VECTOR_MASK);
-                ul.unlock();
-                *remain_ms = -1==pos?TIMER_VECTOR_SIZE:pos;
-                last_remain_ms_ = *remain_ms;
+                *remain_ms = static_cast<unsigned long>(calcRemainLocked(now_tick));
+                last_remain_ms_ = static_cast<long>(*remain_ms);
             }
         }
         return 0;
@@ -550,12 +577,7 @@ int TimerManager::checkExpire(unsigned long* remain_ms)
 
     if(remain_ms) {
         // calc remain time in ms
-        int pos = find_first_set_in_bitmap(cur_jiffies & TIMER_VECTOR_MASK);
-        *remain_ms = -1==pos?TIMER_VECTOR_SIZE:pos;
-    }
-
-    ul.unlock();
-    if(remain_ms) { // revise the remain time
+        *remain_ms = static_cast<unsigned long>(calcRemainLocked(cur_jiffies));
         now_tick = get_tick_count_ms();
         delta_tick = calc_time_elapse_delta_ms(now_tick, last_tick);
         if(*remain_ms <= delta_tick) {
@@ -563,7 +585,8 @@ int TimerManager::checkExpire(unsigned long* remain_ms)
         } else {
             *remain_ms -= (unsigned long)delta_tick;
         }
-        last_remain_ms_ = *remain_ms;
+        last_remain_ms_ = static_cast<long>(*remain_ms);
     }
+    ul.unlock();
     return count;
 }

@@ -82,7 +82,19 @@ public:
     }
     bool isActive() const
     {
-        return bool(task);
+        return state_.load() != State::INACTIVE;
+    }
+    // Cancel a pending (not yet running) task without waiting. The task
+    // callback is moved to `cancelled_task` so the caller can destroy it
+    // outside any lock. Returns false if the task is not in ACTIVE state.
+    bool cancelPending(EventLoop::Task &cancelled_task)
+    {
+        auto expected = State::ACTIVE;
+        if (!state_.compare_exchange_strong(expected, State::INACTIVE)) {
+            return false;
+        }
+        cancelled_task = std::exchange(task, nullptr);
+        return true;
     }
     void cancel(bool inLoopThread)
     {
