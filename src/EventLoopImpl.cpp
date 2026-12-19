@@ -27,6 +27,7 @@
 #include <thread>
 #include <condition_variable>
 #include <exception>
+#include <vector>
 
 KEV_NS_BEGIN
 
@@ -492,9 +493,22 @@ void EventLoop::Token::Impl::clearAllTasks()
 {
     auto loop = loop_.lock();
 
+    // Declared before ul so the callbacks are destroyed after ul releases the lock.
+    std::vector<EventLoop::Task> cancelled_tasks;
+
     std::unique_lock<std::mutex> ul(mutex_);
     pending_ttask_nodes_.splice(pending_ttask_nodes_.end(), std::move(ttask_nodes_));
     pending_dtask_nodes_.splice(pending_dtask_nodes_.end(), std::move(dtask_nodes_));
+
+    // Cancel all pending (not yet running) immediate tasks before waiting for
+    // a running one. Otherwise the loop may start executing tasks queued behind
+    // the running task while this thread is blocked waiting for it to finish.
+    for (auto &ts : pending_ttask_nodes_) {
+        EventLoop::Task cancelled;
+        if (ts->cancelPending(cancelled)) {
+            cancelled_tasks.emplace_back(std::move(cancelled));
+        }
+    }
 
     while(!pending_ttask_nodes_.empty()) {
         bool pop_task = true;
