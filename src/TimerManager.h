@@ -59,7 +59,6 @@ public:
     void setRunningThreadId(std::thread::id tid) { running_tid_ = std::move(tid); }
     bool inSameThread() const { return std::this_thread::get_id() == running_tid_; }
 
-    void clear();
     void shutdown();
 
 public:
@@ -127,6 +126,7 @@ private:
     {
         return timer_node->next_ != nullptr;
     }
+    void clear();
 
     void list_init_head(TimerNode* head);
     void list_add_node(TimerNode* head, TimerNode* timer_node);

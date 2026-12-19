@@ -125,7 +125,7 @@ bool TimerManager::scheduleTimer(TimerNode *timer_node, uint32_t delay_ms, Timer
         timer_node->start_tick_ = now_tick;
         timer_node->delay_ms_ = delay_ms;
         timer_node->mode_ = mode;
-        timer_node->cb_ = std::move(cb);
+        timer_node->cb_.swap(cb);
         
         ret = addTimer(timer_node, FROM_SCHEDULE);
         if (ret) {
@@ -147,9 +147,9 @@ bool TimerManager::scheduleTimer(TimerNode *timer_node, uint32_t delay_ms, Timer
 
 void TimerManager::cancelTimer(TimerNode *timer_node)
 {
-    if(timer_node->cancelled_) {
-        return ;
-    }
+    //if(timer_node->cancelled_) {
+    //    return ;
+    //}
     timer_node->cancelled_ = true;
 
     TimerCallback dead_cb; // hold timer cb temporarily
@@ -177,7 +177,7 @@ void TimerManager::clear()
                 if(reschedule_node_ == timer_node) {
                     reschedule_node_ = nullptr;
                 }
-                if(cancelling_node_) {
+                if(cancelling_node_ == timer_node) {
                     if(isTimerPending(cancelling_node_)) {
                         removeTimer(cancelling_node_);
                     }
@@ -362,6 +362,14 @@ bool TimerManager::addTimer(TimerNode* timer_node, FROM from)
     else
     {// don't support elapse larger than 0xffffffff
         //printf("add_timer, failed, elapse=%lu, start_tick=%lu, last_tick=%lu\n", timer_node->elapse, timer_node->start_tick, last_tick_);
+        KLOGE("TimerManager addTimer failed, this=" << this
+            << ", node=" << timer_node
+            << ", from=" << from
+            << ", elapse=" << elapse_jiffies
+            << ", delay=" << timer_node->delay_ms_
+            << ", start_tick=" << timer_node->start_tick_
+            << ", last_tick=" << last_tick_
+            << ", count=" << timer_count_);
         return false;
     }
     list_add_node(head, timer_node);
@@ -397,7 +405,19 @@ int TimerManager::cascadeTimer(int tv_idx, int tl_idx)
         tmp_node = next_node;
         next_node = next_node->next_;
         tmp_node->resetNode();
-        addTimer(tmp_node, FROM_CASCADE);
+        if (!addTimer(tmp_node, FROM_CASCADE)) {
+            KLOGE("TimerManager cascade failed, this=" << this
+                << ", node=" << tmp_node
+                << ", tv_idx=" << tv_idx
+                << ", tl_idx=" << tl_idx
+                << ", delay=" << tmp_node->delay_ms_
+                << ", start_tick=" << tmp_node->start_tick_
+                << ", last_tick=" << last_tick_
+                << ", count=" << timer_count_);
+            if (--timer_count_ == 0) {
+                last_remain_ms_ = -1;
+            }
+        }
     }
 
     return tl_idx;
@@ -498,7 +518,7 @@ int TimerManager::checkExpire(unsigned long* remain_ms)
         
         ul.lock();
         if(reschedule_node_) {
-            if (reschedule_node_->mode_ == Timer::Mode::REPEATING && !reschedule_node_->cancelled_) {
+            if (!shutdown_ && reschedule_node_->mode_ == Timer::Mode::REPEATING && !reschedule_node_->cancelled_) {
                 const auto delay_ms = reschedule_node_->delay_ms_;
                 if (delay_ms > 0) {
                     auto expected_tick = reschedule_node_->start_tick_ + delay_ms;
