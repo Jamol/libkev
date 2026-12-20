@@ -478,8 +478,8 @@ int TimerManager::cascadeTimer(int tv_idx, int tl_idx)
 #define INDEX(N) ((next_jiffies >> ((N+1) * TIMER_VECTOR_BITS)) & TIMER_VECTOR_MASK)
 int TimerManager::checkExpire(unsigned long* remain_ms)
 {
+    std::unique_lock<std::mutex> ul(mutex_);
     if(0 == timer_count_) {
-        last_remain_ms_ = -1;
         if (remain_ms) {
             *remain_ms = static_cast<unsigned long>(-1);
         }
@@ -494,7 +494,6 @@ int TimerManager::checkExpire(unsigned long* remain_ms)
                 *remain_ms = static_cast<unsigned long>(remain);
             } else {
                 // calc remain time in ms
-                std::unique_lock<std::mutex> ul(mutex_);
                 *remain_ms = static_cast<unsigned long>(calcRemainLocked(now_tick));
                 last_remain_ms_ = static_cast<long>(*remain_ms);
             }
@@ -508,7 +507,6 @@ int TimerManager::checkExpire(unsigned long* remain_ms)
     TimerNode tmp_head;
     list_init_head(&tmp_head);
     std::vector<TimerCallback> timer_cbs; // hold timer cb temporarily
-    std::unique_lock<std::mutex> ul(mutex_);
     while(JIFFIES_COMPARE(cur_jiffies, next_jiffies) >= 0)
     {
         int idx = next_jiffies & TIMER_VECTOR_MASK;
@@ -619,6 +617,9 @@ int TimerManager::checkExpire(unsigned long* remain_ms)
             }
         }
     }
+    // timer_cbs is declared after ul, so it is destroyed before ul. Without
+    // this explicit unlock, the callbacks (which may own timer nodes or call
+    // back into TimerManager) would be released while mutex_ is still held.
     ul.unlock();
     return count;
 }
