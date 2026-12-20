@@ -327,23 +327,46 @@ int TimerManager::find_first_set_in_bitmap(int idx)
 
 int TimerManager::calcRemainLocked(TICK_COUNT_TYPE cur_tick)
 {
-    int remain = find_first_set_in_bitmap(cur_tick & TIMER_VECTOR_MASK);
-    if (-1 == remain) {
-        remain = TIMER_VECTOR_SIZE;
+    constexpr int scan_buckets = 5;
+    int tv0_remain = find_first_set_in_bitmap(cur_tick & TIMER_VECTOR_MASK);
+    const bool tv0_empty = (-1 == tv0_remain);
+    if (tv0_empty) {
+        tv0_remain = TIMER_VECTOR_SIZE;
     }
-    // Timers in tv1 are only cascaded when the next 256ms window boundary is
-    // crossed, which cascades tv_[1][(window + 1) & MASK]. If that bucket has
-    // timers, wake up at the boundary so cascadeTimer() moves them down to tv0
-    // in time, even when tv0 still has a later timer: the boundary may be
-    // closer than the first tv0 slot.
+    // Timers in tv1 are cascaded at each 256ms window boundary: the boundary
+    // at to_boundary cascades tv_[1][((cur_tick >> 8) + 1) & MASK], and each
+    // following bucket is cascaded 256ms later. Wake up at the first boundary
+    // that has a bucket to cascade, so cascadeTimer() moves those timers down
+    // to tv0 in time. Empty buckets can be skipped, which lets poll sleep for
+    // more than 256ms; scanning 5 buckets is enough for a >1s wait without
+    // walking the whole vector on every loop.
+    int to_boundary = TIMER_VECTOR_SIZE - static_cast<int>(cur_tick & TIMER_VECTOR_MASK);
     int next_bucket = static_cast<int>(((cur_tick >> TIMER_VECTOR_BITS) + 1) & TIMER_VECTOR_MASK);
-    if (!list_empty(&tv_[1][next_bucket])) {
-        int to_boundary = TIMER_VECTOR_SIZE - static_cast<int>(cur_tick & TIMER_VECTOR_MASK);
-        if (to_boundary < remain) {
-            remain = to_boundary;
+    int wait = to_boundary + scan_buckets * TIMER_VECTOR_SIZE;
+    for (int k = 0; k < scan_buckets; ++k) {
+        if (!list_empty(&tv_[1][(next_bucket + k) & TIMER_VECTOR_MASK])) {
+            wait = to_boundary + k * TIMER_VECTOR_SIZE;
+            break;
         }
     }
-    return remain;
+    // tv2 is cascaded only when INDEX(0) wraps to 0, i.e. at a tick whose low
+    // 2*TIMER_VECTOR_BITS bits are zero (every 65536ms). Sleeping across that
+    // boundary would postpone moving tv2 timers down to tv1, so they stay
+    // invisible to the bucket scan above and may fire late. Only wake up at
+    // that boundary when its cascade bucket actually has timers.
+    constexpr int tv2_period_bits = 2 * TIMER_VECTOR_BITS;
+    TICK_COUNT_TYPE tv2_boundary = ((cur_tick >> tv2_period_bits) + 1) << tv2_period_bits;
+    int tv2_first_bucket = static_cast<int>((tv2_boundary >> tv2_period_bits) & TIMER_VECTOR_MASK);
+    if (!list_empty(&tv_[2][tv2_first_bucket])) {
+        int to_tv2_cascade = static_cast<int>(tv2_boundary - cur_tick);
+        if (to_tv2_cascade < wait) {
+            wait = to_tv2_cascade;
+        }
+    }
+    if (tv0_empty) {
+        return wait;
+    }
+    return wait < tv0_remain ? wait : tv0_remain;
 }
 
 bool TimerManager::addTimer(TimerNode* timer_node, FROM from)
@@ -576,16 +599,25 @@ int TimerManager::checkExpire(unsigned long* remain_ms)
     }
 
     if(remain_ms) {
-        // calc remain time in ms
-        *remain_ms = static_cast<unsigned long>(calcRemainLocked(cur_jiffies));
-        now_tick = get_tick_count_ms();
-        delta_tick = calc_time_elapse_delta_ms(now_tick, last_tick);
-        if(*remain_ms <= delta_tick) {
-            *remain_ms = 0;
+        if (0 == timer_count_) {
+            *remain_ms = static_cast<unsigned long>(-1);
+            last_remain_ms_ = -1;
         } else {
-            *remain_ms -= (unsigned long)delta_tick;
+            // calc remain time in ms
+            *remain_ms = static_cast<unsigned long>(calcRemainLocked(cur_jiffies));
+            // last_remain_ms_ is the wait time based on last_tick_, so
+            // last_tick_ + last_remain_ms_ is the absolute wakeup tick.
+            // Cache it before *remain_ms is adjusted by delta_tick below,
+            // keeping the same base as scheduleTimer's delay_ms + diff.
+            last_remain_ms_ = static_cast<long>(*remain_ms);
+            now_tick = get_tick_count_ms();
+            delta_tick = calc_time_elapse_delta_ms(now_tick, last_tick);
+            if(*remain_ms <= delta_tick) {
+                *remain_ms = 0;
+            } else {
+                *remain_ms -= (unsigned long)delta_tick;
+            }
         }
-        last_remain_ms_ = static_cast<long>(*remain_ms);
     }
     ul.unlock();
     return count;
