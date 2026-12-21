@@ -83,12 +83,6 @@ public:
             prev_ = nullptr;
             next_ = nullptr;
         }
-        auto cancel()
-        {
-            cancelled_ = true;
-            // NOTE: this TimerNode object may be destroyed when cb_ is reset
-            return std::exchange(cb_, nullptr);
-        }
         
         std::atomic<bool>   cancelled_{ true };
         Timer::Mode         mode_{ Timer::Mode::ONE_SHOT };
@@ -126,7 +120,6 @@ private:
     {
         return timer_node->next_ != nullptr;
     }
-    void clear();
 
     void list_init_head(TimerNode* head);
     void list_add_node(TimerNode* head, TimerNode* timer_node);
@@ -140,17 +133,13 @@ private:
     int find_first_set_in_bitmap(int idx);
     int calcRemainLocked(TICK_COUNT_TYPE cur_tick);
 
-    void handleRunningTimerCancellationLocked(TimerNode* timer_node, std::unique_lock<std::mutex>& ul);
-    void handlePendingTimerCancellationLocked(TimerNode* timer_node);
-
 private:
     EventLoop::Impl* loop_;
     std::mutex mutex_;
     std::mutex running_mutex_;
     std::thread::id running_tid_;
-    TimerNode* running_node_{ nullptr };
+    std::atomic<TimerNode*> running_node_{ nullptr };
     TimerNode* reschedule_node_{ nullptr };
-    TimerNode* cancelling_node_{ nullptr };
     bool shutdown_{ false };
     long last_remain_ms_{ -1 };
     TICK_COUNT_TYPE last_tick_{ 0 };

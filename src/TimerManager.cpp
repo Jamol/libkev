@@ -104,24 +104,14 @@ bool TimerManager::scheduleTimer(TimerNode *timer_node, uint32_t delay_ms, Timer
             return false;
         }
         timer_node->cancelled_ = false;
-        /*if (timer_node == running_node_ && !inSameThread()) {
-            // timer is running, user may reschedule the timer in callback
-            if(reschedule_node_ == timer_node) {
-                reschedule_node_ = nullptr;
-            }
-            ul.unlock();
-            running_mutex_.lock();
-            if(running_node_ == timer_node) {
-                running_node_ = nullptr;
-            }
-            running_mutex_.unlock();
-            ul.lock();
-            if (timer_node->cancelled_) {
-                // timer is cancelled in callback
-                return false;
-            }
-        }*/
-        handlePendingTimerCancellationLocked(timer_node);
+        
+        if(isTimerPending(timer_node)) {
+            removeTimer(timer_node);
+        }
+        if(reschedule_node_ == timer_node) {
+            reschedule_node_ = nullptr;
+        }
+        
         timer_node->start_tick_ = now_tick;
         timer_node->delay_ms_ = delay_ms;
         timer_node->mode_ = mode;
@@ -146,7 +136,7 @@ bool TimerManager::scheduleTimer(TimerNode *timer_node, uint32_t delay_ms, Timer
         } else {
             // scheduling failed, don't leave the callback in the node: the callback may
             // hold a reference back to the node, which would form a reference cycle
-            dead_cb = std::move(timer_node->cb_);
+            timer_node->cb_.swap(dead_cb);
         }
     }
     return ret;
@@ -154,83 +144,60 @@ bool TimerManager::scheduleTimer(TimerNode *timer_node, uint32_t delay_ms, Timer
 
 void TimerManager::cancelTimer(TimerNode *timer_node)
 {
-    //if(timer_node->cancelled_) {
-    //    return ;
-    //}
-    timer_node->cancelled_ = true;
-
     TimerCallback dead_cb; // hold timer cb temporarily
+    bool need_wait;
+    timer_node->cancelled_ = true;
     {
         std::unique_lock<std::mutex> ul(mutex_);
-        handleRunningTimerCancellationLocked(timer_node, ul);
-        handlePendingTimerCancellationLocked(timer_node);
-        dead_cb = timer_node->cancel();
-    }
-}
-
-void TimerManager::clear()
-{
-    std::vector<TimerCallback> dead_cbs; // hold timer cb temporarily
-    std::unique_lock<std::mutex> ul(mutex_);
-    for (int i=0; i<TV_COUNT && timer_count_ > 0; ++i)
-    {
-        for (int j=0; j<TIMER_VECTOR_SIZE && timer_count_ > 0; ++j)
-        {
-            while(!list_empty(&tv_[i][j]))
-            {
-                auto *timer_node = tv_[i][j].next_;
-                cancelling_node_ = timer_node;
-                handleRunningTimerCancellationLocked(timer_node, ul);
-                if(reschedule_node_ == timer_node) {
-                    reschedule_node_ = nullptr;
-                }
-                if(cancelling_node_ == timer_node) {
-                    if(isTimerPending(cancelling_node_)) {
-                        removeTimer(cancelling_node_);
-                    }
-                    dead_cbs.emplace_back(cancelling_node_->cancel());
-                    cancelling_node_ = nullptr;
-                }
-            }
+        timer_node->cancelled_ = true;
+        if(isTimerPending(timer_node)) {
+            removeTimer(timer_node);
         }
+        if(reschedule_node_ == timer_node) {
+            reschedule_node_ = nullptr;
+        }
+        timer_node->cb_.swap(dead_cb);
+        need_wait = running_node_.load() == timer_node;
+    }
+    if (need_wait && !inSameThread()) {
+        std::lock_guard<std::mutex> rg(running_mutex_);
+        auto *expected = timer_node;
+        running_node_.compare_exchange_strong(expected, nullptr);
     }
 }
 
 void TimerManager::shutdown()
 {
+    std::vector<TimerCallback> dead_cbs; // hold timer cb temporarily
+    bool need_wait = false;
     {
-        std::lock_guard<std::mutex> g(mutex_);
+        std::unique_lock<std::mutex> ul(mutex_);
         shutdown_ = true;
-    }
-    clear();
-}
-
-void TimerManager::handleRunningTimerCancellationLocked(TimerNode* timer_node, std::unique_lock<std::mutex>& ul)
-{
-    if (running_node_ == timer_node && !inSameThread()) {
-        if(reschedule_node_ == timer_node) {
-            reschedule_node_ = nullptr;
+        for (int i=0; i<TV_COUNT && timer_count_ > 0; ++i)
+        {
+            for (int j=0; j<TIMER_VECTOR_SIZE && timer_count_ > 0; ++j)
+            {
+                while(!list_empty(&tv_[i][j]))
+                {
+                    auto *timer_node = tv_[i][j].next_;
+                    timer_node->cancelled_ = true;
+                    if(isTimerPending(timer_node)) {
+                        removeTimer(timer_node);
+                    }
+                    if(reschedule_node_ == timer_node) {
+                        reschedule_node_ = nullptr;
+                    }
+                    if(timer_node->cb_) {
+                        dead_cbs.emplace_back(std::exchange(timer_node->cb_, nullptr));
+                    }
+                }
+            }
         }
-        ul.unlock();
-        running_mutex_.lock();
-        if(running_node_ == timer_node) {
-            running_node_ = nullptr;
-        }
-        running_mutex_.unlock();
-        ul.lock();
+        need_wait = running_node_.load() != nullptr;
     }
-}
-
-void TimerManager::handlePendingTimerCancellationLocked(TimerNode* timer_node)
-{
-    if(isTimerPending(timer_node)) {
-        removeTimer(timer_node);
-    }
-    if(reschedule_node_ == timer_node) {
-        reschedule_node_ = nullptr;
-    }
-    if(cancelling_node_ == timer_node) {
-        cancelling_node_ = nullptr;
+    if (need_wait && !inSameThread()) {
+        std::lock_guard<std::mutex> rg(running_mutex_);
+        running_node_.store(nullptr);
     }
 }
 
@@ -502,7 +469,6 @@ int TimerManager::checkExpire(unsigned long* remain_ms)
     }
     TICK_COUNT_TYPE cur_jiffies = now_tick;
     TICK_COUNT_TYPE next_jiffies = last_tick_+1;
-    last_tick_ = now_tick;
     TICK_COUNT_TYPE last_tick = now_tick;
     TimerNode tmp_head;
     list_init_head(&tmp_head);
@@ -526,45 +492,51 @@ int TimerManager::checkExpire(unsigned long* remain_ms)
         }
 #endif
         ++next_jiffies;
-        if (!idx &&
-            !cascadeTimer(1, INDEX(0)) &&
-            !cascadeTimer(2, INDEX(1))) {
-            cascadeTimer(3, INDEX(2));
+        if (!idx) {
+            last_tick_ = next_jiffies - 1;
+            if (!cascadeTimer(1, INDEX(0)) &&
+                !cascadeTimer(2, INDEX(1))) {
+                cascadeTimer(3, INDEX(2));
+            }
         }
         list_combine(&tv_[0][idx], &tmp_head);
         clear_tv0_bitmap(idx);
     }
+    last_tick_ = now_tick;
 
     int count = 0;
     while(!list_empty(&tmp_head))
     {
         reschedule_node_ = tmp_head.next_;
-        running_node_ = reschedule_node_;
         list_remove_node(reschedule_node_);
         --timer_count_;
+
         TimerCallback timer_cb;
         timer_cb.swap(reschedule_node_->cb_);
-        ul.unlock(); // sync nodes in tmp_list with cancel_timer.
+        if (!reschedule_node_->cancelled_ && !shutdown_) {
+            running_node_.store(reschedule_node_);
 
-        {
-            std::lock_guard<std::mutex> rg(running_mutex_);
-            if (running_node_) {
-                //(*running_node_)();
-                if (!running_node_->cancelled_ && timer_cb) {
-                    try {
-                        timer_cb();
-                    } catch (const std::exception &e) {
-                        KLOGE("checkExpire, timer callback threw an exception: " << e.what());
-                    } catch (...) {
-                        KLOGE("checkExpire, timer callback threw an unknown exception");
+            ul.unlock(); // sync nodes in tmp_list with cancel_timer.
+            {
+                std::lock_guard<std::mutex> rg(running_mutex_);
+                auto *timer_node = running_node_.load();
+                if (timer_node) {
+                    if (!timer_node->cancelled_ && timer_cb) {
+                        try {
+                            timer_cb();
+                        } catch (const std::exception &e) {
+                            KLOGE("checkExpire, timer callback threw an exception: " << e.what());
+                        } catch (...) {
+                            KLOGE("checkExpire, timer callback threw an unknown exception");
+                        }
+                        ++count;
                     }
+                    running_node_.store(nullptr);
                 }
-                running_node_ = nullptr;
-                ++count;
             }
+            ul.lock();
         }
-        
-        ul.lock();
+
         if(reschedule_node_) {
             if (!shutdown_ && reschedule_node_->mode_ == Timer::Mode::REPEATING && !reschedule_node_->cancelled_) {
                 const auto delay_ms = reschedule_node_->delay_ms_;
@@ -580,7 +552,9 @@ int TimerManager::checkExpire(unsigned long* remain_ms)
                 } else {
                     reschedule_node_->start_tick_ = now_tick;
                 }
-                timer_cb.swap(reschedule_node_->cb_);
+                if (timer_cb) {
+                    timer_cb.swap(reschedule_node_->cb_);
+                }
                 addTimer(reschedule_node_, FROM_RESCHEDULE);
             } else {
                 //timer_cbs.emplace_back(reschedule_node_->cancel());
