@@ -98,6 +98,7 @@ bool TimerManager::scheduleTimer(TimerNode *timer_node, uint32_t delay_ms, Timer
     // the callback is released after the lock is released, since its destruction
     // may destroy the timer node itself (the callback may own it)
     TimerCallback dead_cb;
+    bool need_update = false;
     {
         std::unique_lock<std::mutex> ul(mutex_);
         if (shutdown_) {
@@ -121,7 +122,7 @@ bool TimerManager::scheduleTimer(TimerNode *timer_node, uint32_t delay_ms, Timer
         if (ret) {
             long diff = static_cast<long>(now_tick - last_tick_);
             long remain = last_remain_ms_;
-            bool need_update = remain == -1;
+            need_update = remain == -1;
             if (remain > 0 && diff >= 0) {
                 uint64_t new_remain = static_cast<uint64_t>(delay_ms)
                     + static_cast<uint64_t>(diff);
@@ -130,14 +131,14 @@ bool TimerManager::scheduleTimer(TimerNode *timer_node, uint32_t delay_ms, Timer
                     need_update = true;
                 }
             }
-            if (need_update && !inSameThread()) {
-                loop_->wakeup();
-            }
         } else {
             // scheduling failed, don't leave the callback in the node: the callback may
             // hold a reference back to the node, which would form a reference cycle
             timer_node->cb_.swap(dead_cb);
         }
+    }
+    if (need_update && !inSameThread()) {
+        loop_->wakeup();
     }
     return ret;
 }

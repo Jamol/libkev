@@ -348,26 +348,6 @@ Result EventLoop::Impl::appendDelayedTask(uint32_t delay_ms, Task task, EventLoo
     return Result::OK;
 }
 
-template <typename Callable>
-class auto_clean
-{
-public:
-    auto_clean(Callable &&c) : c_(std::move(c)) {}
-    auto_clean(auto_clean&& other)
-    : c_(std::move(other.c_)), cleared_(other.cleared_)
-    {
-        other.cleared_ = true;
-    }
-    auto_clean(const auto_clean&) = delete;
-    ~auto_clean() { if (!cleared_) c_(); }
-    
-    auto_clean& operator=(const auto_clean&) = delete;
-    auto_clean& operator=(auto_clean&&) = delete;
-
-private:
-    Callable c_;
-    bool cleared_ = false;
-};
 Result EventLoop::Impl::sync(Task task, EventLoopToken *token, const char *debug_str)
 {
     if(inSameThread()) {
@@ -378,12 +358,11 @@ Result EventLoop::Impl::sync(Task task, EventLoopToken *token, const char *debug
         std::condition_variable cv;
         bool ready = false;
         bool executed = false;
-        auto clean = [&] {
+        auto sc = make_defer([&] {
             std::lock_guard<std::mutex> g(m);
             ready = true;
             cv.notify_one(); // the waiting thread may block again since m is not released
-        };
-        auto_clean<decltype(clean)> sc(std::move(clean));
+        });
         auto task_sync = [&, sc{std::move(sc)}] {
             task();
             executed = true;
